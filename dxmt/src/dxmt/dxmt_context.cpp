@@ -974,22 +974,29 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   static std::atomic<uint64_t> diag_flush_seq{0};
   static std::atomic<uint64_t> diag_big_flushes{0};
   static std::atomic<unsigned> diag_max_encoders{0};
-  const uint64_t diag_seq = diag_flush_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-  const bool diag_coalescer = encoder_count > 64;
-  uint64_t diag_big = 0;
-  if (diag_coalescer)
-    diag_big = diag_big_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
-  unsigned diag_prev_max = diag_max_encoders.load(std::memory_order_relaxed);
-  while (encoder_count > diag_prev_max &&
-         !diag_max_encoders.compare_exchange_weak(diag_prev_max, encoder_count, std::memory_order_relaxed)) {
-  }
   static const bool diag_enc_probe_on = [] {
     const char *e = std::getenv("DXMT_ENC_PROBE");
     return e && e[0] == '1';
   }();
-  const bool diag_sample = diag_enc_probe_on &&
-                           (diag_seq <= 4 || !(diag_seq % 600) ||
-                            (diag_coalescer && (diag_big <= 8 || !(diag_big % 60))));
+  // Efficiency: the counters below exist only for the probe dump, so with
+  // the probe off (the default) a flush must not pay three atomic RMWs for
+  // diagnostics nobody reads. With the probe on, the counting order and
+  // the sampling condition are exactly as before.
+  const bool diag_coalescer = encoder_count > 64;
+  uint64_t diag_seq = 0;
+  uint64_t diag_big = 0;
+  bool diag_sample = false;
+  if (diag_enc_probe_on) {
+    diag_seq = diag_flush_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (diag_coalescer)
+      diag_big = diag_big_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
+    unsigned diag_prev_max = diag_max_encoders.load(std::memory_order_relaxed);
+    while (encoder_count > diag_prev_max &&
+           !diag_max_encoders.compare_exchange_weak(diag_prev_max, encoder_count, std::memory_order_relaxed)) {
+    }
+    diag_sample = diag_seq <= 4 || !(diag_seq % 600) ||
+                  (diag_coalescer && (diag_big <= 8 || !(diag_big % 60)));
+  }
   // Slot tables live outside the lambda so the pre and post dumps of
   // one flush share one identity mapping (a-slot/t-slot numbers are
   // comparable across the two lines).

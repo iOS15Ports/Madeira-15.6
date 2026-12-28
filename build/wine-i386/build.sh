@@ -133,6 +133,7 @@ if [ $# -eq 0 ] || is_in d3d9-wined3d "$@"; then TARGETS+=("$D3D9_WINED3D"); fi
 echo "== ${#TARGETS[@]} i386 modules (skipped by policy: ${#SKIP[@]} names) =="
 
 # -------------------------------------------------------------------- build
+_i386_t0=$(date +%s)
 cd "$B"
 set +e
 make -k -j"$JOBS" "${TARGETS[@]}" > "$LOG" 2>&1
@@ -161,6 +162,8 @@ for t in "${TARGETS[@]}"; do
     mv -f "$DEST/$b.tmp" "$DEST/$b"
 done
 echo "== installed ${#TARGETS[@]} Wine modules into app/Madeira/i386-windows =="
+echo "TIMING wine-i386-wine-modules: $(( $(date +%s) - _i386_t0 ))s"
+_i386_t0=$(date +%s)
 
 # --------------------------------------------------------------------- DXMT
 # The i386 build of dxmt (d3d11/dxgi/d3d10core/winemetal and the
@@ -212,6 +215,7 @@ EOF
     "$STRIP" -o "$DEST/d3d9shim.dll" build-pe-i386/src/d3d9shim/d3d9shim.dll
     "$STRIP" -o "$DEST/d3d9-emulated.dll" build-pe-i386/src/d3d9/d3d9.dll
     echo "== installed DXMT i386 d3d11/dxgi/d3d10core/winemetal and d3d9 (shim + emulated) =="
+    echo "TIMING wine-i386-dxmt-modules: $(( $(date +%s) - _i386_t0 ))s"
     # Every module that carries a command library must be an iOS one; a macOS
     # container is what makes 32-bit d3d11 games abort with MTLLibraryError 1.
     # A module with no command library at all is fine (dxgi/d3d10core/winemetal

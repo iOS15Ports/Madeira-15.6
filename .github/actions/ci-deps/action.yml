@@ -48,13 +48,22 @@ runs:
           llvm-mingw-20260421-X64
           llvm-mingw-20260421-ARM64
 
+    # ISO 周粒度 key，不再带 run_id/run_attempt 每次存一份新副本；
+    # restore-keys 回退上一周 v2，再回退旧 key 过渡。
+    - name: Compute the cache week
+      id: cache-week
+      shell: bash
+      run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
     - name: Restore Homebrew downloads
       id: brew-cache
       uses: actions/cache/restore@v4
       with:
         path: ~/Library/Caches/Homebrew/downloads
-        key: brew-downloads-macos26-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: brew-downloads-macos26-${{ runner.arch }}-
+        key: brew-downloads-macos26-v2-${{ runner.arch }}-${{ steps.cache-week.outputs.week }}
+        restore-keys: |
+          brew-downloads-macos26-v2-${{ runner.arch }}-
+          brew-downloads-macos26-${{ runner.arch }}-
 
     - name: Record restored Homebrew downloads
       id: brew-before
@@ -137,7 +146,7 @@ runs:
       run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py downloads ~/Library/Caches/Homebrew/downloads)" >> "$GITHUB_OUTPUT"
 
     - name: Save Homebrew downloads
-      if: success() && steps.brew-before.outputs.fingerprint != steps.brew-after.outputs.fingerprint
+      if: success() && steps.brew-before.outputs.fingerprint != steps.brew-after.outputs.fingerprint && steps.brew-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: ~/Library/Caches/Homebrew/downloads

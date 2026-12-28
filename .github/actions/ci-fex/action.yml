@@ -21,13 +21,21 @@ runs:
         key: llvm-mingw-20260421-macos-universal
         fail-on-cache-miss: true
 
+    # ISO 周粒度 key，不再带 run_id 每次存一份新副本；restore-keys
+    # 回退上一周 v3，再回退旧 v2/v1 过渡。
+    - name: Compute the cache week
+      id: cache-week
+      shell: bash
+      run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
     - name: Cache ccache（FEX 编译缓存）
       id: ccache
       uses: actions/cache/restore@v4
       with:
         path: .ccache
-        key: ccache-macos26-v2-${{ runner.arch }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}-${{ github.run_id }}
+        key: ccache-macos26-v3-${{ runner.arch }}-${{ hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py') }}-${{ steps.cache-week.outputs.week }}
         restore-keys: |
+          ccache-macos26-v3-${{ runner.arch }}-
           ccache-macos26-v2-${{ runner.arch }}-
           ${{ runner.arch == 'X64' && format('ccache-macos26-v1-{0}-', hashFiles('build/fex-ios/build.sh', 'build/fex-ios/prepare.py')) || 'ccache-macos26-ARM64-v1-' }}
 
@@ -117,8 +125,21 @@ runs:
       working-directory: /Users/runner/work/Madeira/Madeira
       run: echo "fingerprint=$(python3 tools/ci/cache-fingerprint.py ccache .ccache)" >> "$GITHUB_OUTPUT"
 
+    # build-all.sh 把 CCACHE_MAXSIZE 设为 3G；保存前 trim 到 768M，
+    # 否则周 key 首次保存一份就可能把仓库缓存再次顶过 10GB 上限，
+    # 把别的完成产物缓存挤掉。运行期上限不变，只限制保存体积。
+    - name: Trim FEX compilation cache before saving
+      if: success() && steps.ccache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        if [ -d .ccache ] && command -v ccache >/dev/null 2>&1; then
+          CCACHE_DIR="$PWD/.ccache" ccache --max-size=768M --cleanup || true
+          CCACHE_DIR="$PWD/.ccache" ccache --show-stats || true
+        fi
+
     - name: Save FEX compilation cache
-      if: success() && steps.ccache-before.outputs.fingerprint != steps.ccache-after.outputs.fingerprint
+      if: success() && steps.ccache-before.outputs.fingerprint != steps.ccache-after.outputs.fingerprint && steps.ccache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: .ccache

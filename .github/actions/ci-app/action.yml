@@ -34,6 +34,10 @@ inputs:
   prerelease:
     description: prerelease
     required: true
+  publish:
+    description: publish Release (false = PR/opt 验证构建，只上传 artifact)
+    required: false
+    default: 'true'
   github_token:
     description: github_token
     required: true
@@ -128,6 +132,16 @@ runs:
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
         echo "staged native libraries fingerprint: $sha"
 
+    # App 增量缓存用 ISO 周粒度 key，不再带 run_id/run_attempt（也不带
+    # dxmtsha/project hash）：旧 key 每次构建都存一份新的完整副本，
+    # 42 份共 4.94GiB 把仓库缓存顶过 10GB 上限。restore-keys 先回退到
+    # 上一周的 v4，再回退旧 v3 过渡；同一周内精确命中就不再重存，
+    # 缓存最多旧一周，xcodebuild 增量判断本身不受影响。
+    - name: Compute the cache week
+      id: cache-week
+      shell: bash
+      run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
     - name: Restore App incremental build (with Xcode CAS cache)
       id: app-cache
       uses: actions/cache/restore@v4
@@ -137,8 +151,10 @@ runs:
           ci-DD/Madeira-DD/ModuleCache.noindex
           ci-DD/Madeira-DD/SDKStatCaches.noindex
           ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
-        key: app-v3-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.configuration }}-${{ env.APP_ONLY }}-${{ hashFiles('app/Madeira.xcodeproj/project.pbxproj', 'app/Madeira.xcodeproj/xcshareddata/xcschemes/**', 'app/Madeira/Info.plist', 'app/Madeira/Madeira.entitlements', 'tools/ci/build-all.sh', 'build/dxmt-pe/build.sh', 'build/dxmt-pe/prepare-meson.py', 'build/dxmt-pe/native-osx.txt', 'build/dxmt-pe/verify-metallib.py') }}-${{ inputs.dxmtsha }}-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: app-v3-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.configuration }}-${{ env.APP_ONLY }}-
+        key: app-v4-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.configuration }}-${{ env.APP_ONLY }}-${{ steps.cache-week.outputs.week }}
+        restore-keys: |
+          app-v4-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.configuration }}-${{ env.APP_ONLY }}-
+          app-v3-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.configuration }}-${{ env.APP_ONLY }}-
 
     - name: app（xcodebuild 编译冒烟）
       id: app
@@ -150,7 +166,7 @@ runs:
       run: tools/ci/build-all.sh app
 
     - name: Save App incremental build
-      if: ${{ !cancelled() && (steps.app.outcome == 'success' || steps.app.outcome == 'failure') }}
+      if: ${{ !cancelled() && (steps.app.outcome == 'success' || steps.app.outcome == 'failure') && steps.app-cache.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v4
       with:
         path: |
@@ -214,7 +230,7 @@ runs:
         if-no-files-found: ignore
 
     - name: Delete the old release for this channel
-      if: inputs.app_only != 'true'
+      if: inputs.app_only != 'true' && inputs.publish == 'true'
       uses: cb80/delrel@latest
       with:
         tag: ${{ inputs.tag }}
@@ -222,7 +238,7 @@ runs:
       continue-on-error: true
 
     - name: Publish nightly pre-release
-      if: inputs.app_only != 'true'
+      if: inputs.app_only != 'true' && inputs.publish == 'true'
       uses: softprops/action-gh-release@v2
       with:
         tag_name: ${{ inputs.tag }}

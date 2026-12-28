@@ -114,31 +114,92 @@ SUCCEEDED=0
 FAILED=0
 FAILED_FILES=""
 
+# Parallel compile pool (efficiency, 2026-12-29): this script used to compile
+# ~87 TUs strictly serially, which is most of the ci-dxmt stage whenever the
+# completed-DXMT cache misses (any dxmt tree change). The hosted macos-26 ARM
+# runner has 3 CPUs / 7GB, so default to 2 concurrent clangs (DXMT_JOBS=1
+# restores the old serial behaviour, 3 is the cap). Same compiler, same flags,
+# same objects -- only scheduling changes. Bash 3.2-safe: indexed arrays, FIFO
+# reap of the oldest job, per-file .status/.err, counters updated only in the
+# parent at reap time. Generated headers (shader-headers, version.h,
+# dxmt_command.h) are still produced before the sections that consume them.
+DXMT_JOBS="${DXMT_JOBS:-2}"
+case "$DXMT_JOBS" in ''|*[!0-9]*) DXMT_JOBS=2 ;; esac
+if [ "$DXMT_JOBS" -lt 1 ]; then DXMT_JOBS=1; fi
+if [ "$DXMT_JOBS" -gt 3 ]; then DXMT_JOBS=3; fi
+_dxmt_ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
+case "$_dxmt_ncpu" in ''|*[!0-9]*) _dxmt_ncpu=2 ;; esac
+if [ "$DXMT_JOBS" -gt "$_dxmt_ncpu" ]; then DXMT_JOBS=$_dxmt_ncpu; fi
+echo "dxmt-ios compile jobs: $DXMT_JOBS (DXMT_JOBS=1 for serial)"
+COMPILE_PIDS=()
+COMPILE_NAMES=()
+COMPILE_NEXT=0
+COMPILE_SENT=0
+_dxmt_compile_t0=$(date +%s)
+
+reap_compile() {
+    local name="${COMPILE_NAMES[$COMPILE_NEXT]}" pid="${COMPILE_PIDS[$COMPILE_NEXT]}" rc=0
+    wait "$pid" || rc=$?
+    if [ "$rc" -eq 0 ] && [ -f "$OBJ_DIR/$name.status" ]; then
+        rc=$(cat "$OBJ_DIR/$name.status")
+    fi
+    case "$rc" in ''|*[!0-9]*) rc=125 ;; esac
+    if [ "$rc" -eq 0 ] && [ ! -s "$OBJ_DIR/$name.o" ]; then rc=125; fi
+    if [ "$rc" -eq 0 ]; then
+        printf "  %-40s OK\n" "$name"
+        SUCCEEDED=$((SUCCEEDED+1))
+    else
+        printf "  %-40s FAILED (rc=%s)\n" "$name" "$rc"
+        FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
+    fi
+    COMPILE_NEXT=$((COMPILE_NEXT+1))
+}
+
+dispatch_compile() {
+    local name=$1
+    shift
+    rm -f "$OBJ_DIR/$name.status"
+    if [ "$DXMT_JOBS" -eq 1 ]; then
+        if "$@" 2>"$OBJ_DIR/$name.err" && [ -s "$OBJ_DIR/$name.o" ]; then
+            printf "  %-40s OK\n" "$name"
+            SUCCEEDED=$((SUCCEEDED+1))
+        else
+            printf "  %-40s FAILED\n" "$name"
+            FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
+        fi
+        return 0
+    fi
+    ( "$@" >"$OBJ_DIR/$name.out" 2>"$OBJ_DIR/$name.err"; echo $? >"$OBJ_DIR/$name.status" ) &
+    COMPILE_PIDS[$COMPILE_SENT]=$!
+    COMPILE_NAMES[$COMPILE_SENT]=$name
+    COMPILE_SENT=$((COMPILE_SENT+1))
+    if [ $((COMPILE_SENT - COMPILE_NEXT)) -ge "$DXMT_JOBS" ]; then
+        reap_compile
+    fi
+}
+
+wait_compiles() {
+    while [ "$COMPILE_NEXT" -lt "$COMPILE_SENT" ]; do
+        reap_compile
+    done
+    echo "dxmt-ios compile wall: $(( $(date +%s) - _dxmt_compile_t0 ))s (jobs=$DXMT_JOBS)"
+}
+
 compile_objc() {
     local src=$1 name=$2
     local relative="${src#"$DXMT_SRC/"}" original_directory="$(dirname "$src")" origin=""
     # MADEIRA_ONLY=<name>: recompile one object only.
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang $COMMON_FLAGS -x objective-c $INCLUDES -I"$original_directory" \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK$origin"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+    dispatch_compile "$name" xcrun -sdk iphoneos clang $COMMON_FLAGS -x objective-c $INCLUDES -I"$original_directory" \
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 compile_c() {
     local src=$1 name=$2 extra="${3:-}"
     # MADEIRA_ONLY=<name>: recompile one object only.
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang $COMMON_FLAGS -std=c11 -Wall $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+    dispatch_compile "$name" xcrun -sdk iphoneos clang $COMMON_FLAGS -std=c11 -Wall $extra \
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 compile_cxx() {
@@ -147,13 +208,8 @@ compile_cxx() {
     extra="$extra -I$(dirname "$src") -I$REPO_ROOT/FEX/External/fmt/include -DFMT_HEADER_ONLY=1"
     # MADEIRA_ONLY=<name>: recompile one object only.
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang++ $COMMON_FLAGS $CXX_FLAGS $INCLUDES $INCLUDES_DIRECTX $INCLUDES_SHADERS $LLVM_INCLUDES $AIRCONV_DEFS $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+    dispatch_compile "$name" xcrun -sdk iphoneos clang++ $COMMON_FLAGS $CXX_FLAGS $INCLUDES $INCLUDES_DIRECTX $INCLUDES_SHADERS $LLVM_INCLUDES $AIRCONV_DEFS $extra \
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 # MADEIRA: the native D3D9 frontend and its substrate (section 8.10 step 1).
@@ -162,27 +218,17 @@ compile_madeira_cxx() {
     local relative="${src#"$DXMT_SRC/"}"
     extra="$extra -I$(dirname "$src")"
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang++ $COMMON_FLAGS $MADEIRA_CXX_FLAGS $MADEIRA_WARNINGS \
+    dispatch_compile "$name" xcrun -sdk iphoneos clang++ $COMMON_FLAGS $MADEIRA_CXX_FLAGS $MADEIRA_WARNINGS \
         $MADEIRA_INCLUDES $INCLUDES_DIRECTX $INCLUDES_SHADERS $MADEIRA_DEFS $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK$origin"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 compile_madeira_c() {
     local src=$1 name=$2 extra="${3:-}"
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang $COMMON_FLAGS -std=c11 $MADEIRA_WARNINGS \
+    dispatch_compile "$name" xcrun -sdk iphoneos clang $COMMON_FLAGS -std=c11 $MADEIRA_WARNINGS \
         $MADEIRA_INCLUDES $INCLUDES_DIRECTX $INCLUDES_SHADERS $MADEIRA_DEFS $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 
 # ---- madeira-d3d12 M1 canary (optional) -------------------------------------
@@ -193,13 +239,8 @@ compile_objcxx_arc() {
     local src=$1 name=$2 extra="${3:-}"
     # MADEIRA_ONLY=<name>: recompile one object only.
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then return 0; fi
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang++ $COMMON_FLAGS -std=c++20 -fobjc-arc -x objective-c++ $extra \
-        -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+    dispatch_compile "$name" xcrun -sdk iphoneos clang++ $COMMON_FLAGS -std=c++20 -fobjc-arc -x objective-c++ $extra \
+        -c "$src" -o "$OBJ_DIR/$name.o"
 }
 if [[ -f "$BUILD_DIR/../madeira-d3d12/deps.sh" ]] && \
    source "$BUILD_DIR/../madeira-d3d12/deps.sh"; then
@@ -300,14 +341,9 @@ for cpp in BlobContainer.cpp DXBCUtils.cpp ShaderBinary.cpp; do
     name=dxbc_$(basename "$cpp" .cpp)
     if [ -n "${MADEIRA_ONLY:-}" ] && [ "$name" != "$MADEIRA_ONLY" ]; then continue; fi
     # ShaderBinary uses `throw`, so we can't use -fno-exceptions from CXX_FLAGS.
-    printf "  %-40s " "$name"
-    if xcrun -sdk iphoneos clang++ $COMMON_FLAGS -std=c++20 -fno-rtti \
+    dispatch_compile "$name" xcrun -sdk iphoneos clang++ $COMMON_FLAGS -std=c++20 -fno-rtti \
             $INCLUDES $INCLUDES_DIRECTX $AIRCONV_DEFS \
-            -c "$DXMT_ROOT/libs/DXBCParser/$cpp" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/$name.err"; then
-        echo "OK"; SUCCEEDED=$((SUCCEEDED+1))
-    else
-        echo "FAILED"; FAILED=$((FAILED+1)); FAILED_FILES="$FAILED_FILES $name"
-    fi
+            -c "$DXMT_ROOT/libs/DXBCParser/$cpp" -o "$OBJ_DIR/$name.o"
 done
 
 echo "=== MADEIRA: dxmt_madeira_native -- generated headers ==="
@@ -407,6 +443,7 @@ compile_madeira_c "$DXMT_SRC/d3d9/unix/d3d9_unix.c" d3d9_unix
 compile_madeira_c "$DXMT_SRC/d3d9/unix/d3d9_unix_table.c" d3d9_unix_table
 compile_madeira_cxx "$DXMT_SRC/d3d9/unix/d3d9_native_glue.cpp" d3d9_native_glue
 
+wait_compiles
 echo ""
 echo "Results: $SUCCEEDED succeeded, $FAILED failed"
 if [ -n "$FAILED_FILES" ]; then

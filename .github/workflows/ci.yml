@@ -1,7 +1,8 @@
 # port-ci — Madeira iOS 15.6 单 job 串行构建
 #
 # 分支纪律（重要）:
-#   * 只允许在 port/ios15.6（正式通道）和 dev（测试通道，需 [build]）上运行。
+#   * 只允许在 port/ios15.6（正式通道）和 dev（测试通道，需 [build]）上运行；
+#     PR 到 dev 与 opt/* 分支是验证通道：完整构建但永不发 Release。
 #   * main 保持与上游 willfaust/Madeira 同步的干净镜像，禁止拿来跑构建。
 #   * 构建逻辑全部在 tools/ci/build-all.sh 和 .github/actions/ci-*，本文件只做单 job 串行编排。
 #   * 定时保活由独立的 keepalive.yml 负责（每天检查，超过 5 天未成功构建才触发一次）。
@@ -10,6 +11,8 @@ name: port-ci
 on:
   push:
     branches: [port/ios15.6, dev]
+  pull_request:
+    branches: [dev]
   workflow_dispatch:
     inputs:
       arm_runner:
@@ -67,12 +70,14 @@ jobs:
           fi
           mkdir -p /Users/runner/work/Madeira/Madeira/ci-logs
 
-      - name: Guard — 只允许 port/ios15.6 或 dev
+      - name: Guard — 只允许 port/ios15.6、dev、PR 到 dev 或 opt/*
         run: |
           case "$GITHUB_REF" in
             refs/heads/port/ios15.6) echo "分支正确（正式通道）: $GITHUB_REF" ;;
             refs/heads/dev) echo "分支正确（测试通道）: $GITHUB_REF" ;;
-            *) echo "::error::CI 只允许在 port/ios15.6 或 dev 分支运行（当前 $GITHUB_REF），不要拿原版分支跑构建"; exit 1 ;;
+            refs/pull/*/merge) echo "PR 验证通道（不发 Release）: $GITHUB_REF" ;;
+            refs/heads/opt/*) echo "opt 验证通道（不发 Release）: $GITHUB_REF" ;;
+            *) echo "::error::CI 只允许在 port/ios15.6、dev、PR 到 dev 或 opt/* 分支运行（当前 $GITHUB_REF），不要拿原版分支跑构建"; exit 1 ;;
           esac
 
       - name: Release channel
@@ -81,7 +86,18 @@ jobs:
           if [ "$GITHUB_REF" = "refs/heads/dev" ]; then
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "title=Madeira iOS 15.6 移植 Nightly（dev 测试构建）" >> "$GITHUB_OUTPUT"
+            echo "file=Madeira-15.6-dev.ipa" >> "$GITHUB_OUTPUT"
+            echo "configuration=Debug" >> "$GITHUB_OUTPUT"
+            echo "debug_dylib=YES" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_REF" != "refs/heads/port/ios15.6" ]; then
+            # PR / opt/* 验证通道：与 dev 相同的 Debug 构建，只上传
+            # artifact，publish=false 保证不删不发任何 Release。
+            echo "tag=nightly" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "title=Madeira iOS 15.6 验证构建（不发布）" >> "$GITHUB_OUTPUT"
             echo "file=Madeira-15.6-dev.ipa" >> "$GITHUB_OUTPUT"
             echo "configuration=Debug" >> "$GITHUB_OUTPUT"
             echo "debug_dylib=YES" >> "$GITHUB_OUTPUT"
@@ -90,6 +106,7 @@ jobs:
             [ -n "$version" ] || { echo "::error::MARKETING_VERSION not found in project.pbxproj"; exit 1; }
             echo "tag=v$version" >> "$GITHUB_OUTPUT"
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "title=Madeira iOS 15.6 移植 v$version" >> "$GITHUB_OUTPUT"
             echo "file=Madeira-15.6-v$version.ipa" >> "$GITHUB_OUTPUT"
             echo "configuration=Release" >> "$GITHUB_OUTPUT"
@@ -218,6 +235,7 @@ jobs:
           tag: ${{ steps.channel.outputs.tag }}
           title: ${{ steps.channel.outputs.title }}
           prerelease: ${{ steps.channel.outputs.prerelease }}
+          publish: ${{ steps.channel.outputs.publish }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload single-runner logs
