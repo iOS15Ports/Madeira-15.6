@@ -256,7 +256,7 @@ diff --git a/dlls/opengl32/unix_private.h b/dlls/opengl32/unix_private.h
 index 1eb571e1733..3aa5aa28778 100644
 --- a/dlls/opengl32/unix_private.h
 +++ b/dlls/opengl32/unix_private.h
-@@ -75,19 +75,66 @@ static inline GLsync get_unix_sync( GLsync sync )
+@@ -75,19 +75,81 @@ static inline GLsync get_unix_sync( GLsync sync )
  
  #ifdef _WIN64
  
@@ -322,6 +322,21 @@ index 1eb571e1733..3aa5aa28778 100644
 +#ifdef WINE_IOS
 +    if (&madeira_gl_wow64_calls) __atomic_fetch_add( &madeira_gl_wow64_calls, 1, __ATOMIC_RELAXED );
 +    if (madeira_gl_count_call) madeira_gl_count_call( caller );
++#endif
++#ifdef WINE_IOS
++    /* #58: ios_wow_host_ptr() is +ios_wow_base(); a zero base (window not
++     * bound/resolved on this thread) would dereference the raw guest
++     * address and segfault in thread attach. Reject before dereferencing
++     * and fall back to this thread's host TEB, logging once. */
++    {
++        extern ULONG_PTR ios_wow_base(void);
++        if (!teb32 || !ios_wow_base())
++        {
++            static int logged;
++            if (!__atomic_exchange_n( &logged, 1, __ATOMIC_RELAXED )) fprintf( stderr, "[opengl32] #58 get_teb64: teb32=%#lx no wow base, using host TEB\n", (unsigned long)teb32 );
++            return NtCurrentTeb();
++        }
++    }
 +#endif
 +    TEB32 *teb32_ptr = ios_wow_host_ptr( teb32 );
      return (TEB *)((char *)teb32_ptr + teb32_ptr->WowTebOffset);

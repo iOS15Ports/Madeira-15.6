@@ -6877,7 +6877,8 @@ void server_init_process_done(void)
      * runtime installer process actually starts, with the current
      * MADEIRA_DOCK_INSTALLERS value, so the next PUKEY log proves whether
      * the installer reaches init_process_done and under which setting.
-     * One line per installer process; nothing is terminated or skipped.
+     * One line per installer process; nothing is terminated or skipped unless
+     * MADEIRA_SKIP_CHILD_INSTALLERS=1 and it is exactly vcredist_x86.exe (i386).
      * The image name comes from this process's PEB (the main_argc/main_argv
      * globals of upstream loader.c do not exist in this tree). */
     {
@@ -6907,9 +6908,20 @@ void server_init_process_done(void)
                     (k + 1 < sizeof(installers) / sizeof(installers[0]) || !name[m]))
                 {
                     const char *dock_inst = getenv( "MADEIRA_DOCK_INSTALLERS" );
+                    const char *skip = getenv( "MADEIRA_SKIP_CHILD_INSTALLERS" );
+                    extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
+                    int skip_this = skip && skip[0] == '1' && !skip[1] && !suspend &&
+                        ios_proc_socket_index() >= 0 &&
+                        !strcmp( name, "vcredist_x86.exe" ) &&
+                        ios_cur_image_info()->Machine == IMAGE_FILE_MACHINE_I386;
                     dprintf( STDERR_FILENO,
-                             "[dock-installers] #82 installer process started: %s (MADEIRA_DOCK_INSTALLERS=%s, diagnostic only, not skipped)\n",
-                             name, dock_inst ? dock_inst : "(unset)" );
+                             "[dock-installers] #82 installer process started: %s (MADEIRA_DOCK_INSTALLERS=%s, MADEIRA_SKIP_CHILD_INSTALLERS=%s%s)\n",
+                             name, dock_inst ? dock_inst : "(unset)",
+                             skip ? skip : "(unset)", skip_this ? ", skipping with exit 0" : "" );
+                    /* #82 opt-in (default off): only the exact x86 vcredist
+                     * that stack-overflows under FEX; exit this pseudo-process
+                     * only (process_exit_wrapper), never the shared host. */
+                    if (skip_this) process_exit_wrapper( 0 );
                     break;
                 }
             }
